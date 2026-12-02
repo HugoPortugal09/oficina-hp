@@ -3,7 +3,15 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import nodemailer from 'nodemailer';
-import { getServerData, setServerData, getAllServerData } from './server-storage.mjs';
+import {
+  getServerData,
+  setServerData,
+  getAllServerData,
+  upsertServerItem,
+  deleteServerItem,
+  getTombstones,
+  getServerStats
+} from './server-storage.mjs';
 
 let cronModule = null;
 try {
@@ -121,6 +129,16 @@ setInterval(() => {
     }
   }
 }, 25000);
+
+function sendNoCacheJson(res, statusCode, payload) {
+  res.writeHead(statusCode, {
+    'Content-Type': 'application/json; charset=UTF-8',
+    'Cache-Control': 'no-store, no-cache, must-revalidate, max-age=0',
+    'Pragma': 'no-cache',
+    'Expires': '0'
+  });
+  res.end(JSON.stringify(payload));
+}
 
 const server = http.createServer(async (req, res) => {
   // CORS Headers
@@ -256,10 +274,72 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
-  // API Route: GET /api/data-all (Devolve todas as coleções do servidor)
-  if (req.url === '/api/data-all' && req.method === 'GET') {
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ success: true, data: getAllServerData() }));
+  // API Route: GET /api/sync-status (Estado e contagens atuais do servidor central)
+  if (req.url.startsWith('/api/sync-status') && req.method === 'GET') {
+    sendNoCacheJson(res, 200, { success: true, ...getServerStats() });
+    return;
+  }
+
+  // API Route: POST /api/item/:key (Upsert ou remoção individual instantânea sem enviar coleção inteira)
+  if (req.url.startsWith('/api/item/') && req.method === 'POST') {
+    const key = decodeURIComponent(req.url.replace(/^\/api\/item\//, '').split('?')[0]);
+    let body = '';
+    req.on('data', chunk => { body += chunk; });
+    req.on('end', () => {
+      try {
+        const payload = JSON.parse(body);
+        if (payload.deleteId || payload.deleteNumero) {
+          const result = deleteServerItem(key, payload.deleteId, payload.deleteNumero);
+          broadcastSync(key);
+          sendNoCacheJson(res, 200, { success: true, key, ...result });
+          return;
+        }
+        if (payload.item && typeof payload.item === 'object') {
+          const savedItem = upsertServerItem(key, payload.item);
+          broadcastSync(key);
+          sendNoCacheJson(res, 200, { success: true, key, item: savedItem });
+          return;
+        }
+        sendNoCacheJson(res, 400, { success: false, error: 'Payload inválido: esperado item ou deleteId/deleteNumero' });
+      } catch (err) {
+        sendNoCacheJson(res, 400, { success: false, error: err.message });
+      }
+    });
+    return;
+  }
+
+  // API Route: POST /api/data-chunk/:key (Envio em blocos pequenos para coleções grandes como folhas_servico)
+  if (req.url.startsWith('/api/data-chunk/') && req.method === 'POST') {
+    const key = decodeURIComponent(req.url.replace(/^\/api\/data-chunk\//, '').split('?')[0]);
+    let body = '';
+    req.on('data', chunk => { body += chunk; });
+    req.on('end', () => {
+      try {
+        const payload = JSON.parse(body);
+        const items = Array.isArray(payload.items) ? payload.items : [];
+        const chunkIndex = Number(payload.chunkIndex ?? 0);
+        const totalChunks = Number(payload.totalChunks ?? 1);
+        const merged = setServerData(key, items);
+        if (chunkIndex + 1 >= totalChunks) {
+          broadcastSync(key);
+        }
+        sendNoCacheJson(res, 200, {
+          success: true,
+          key,
+          chunkIndex,
+          totalChunks,
+          count: Array.isArray(merged) ? merged.length : 0
+        });
+      } catch (err) {
+        sendNoCacheJson(res, 400, { success: false, error: err.message });
+      }
+    });
+    return;
+  }
+
+  // API Route: GET /api/data-all (Devolve todas as coleções do servidor + tombstones)
+  if (req.url.startsWith('/api/data-all') && req.method === 'GET') {
+    sendNoCacheJson(res, 200, { success: true, data: getAllServerData(), tombstones: getTombstones() });
     return;
   }
 
@@ -268,8 +348,7 @@ const server = http.createServer(async (req, res) => {
     const key = decodeURIComponent(req.url.replace(/^\/api\/data\//, '').split('?')[0]);
     if (req.method === 'GET') {
       const data = getServerData(key);
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ success: true, key, data }));
+      sendNoCacheJson(res, 200, { success: true, key, data, tombstones: getTombstones()[key] || {} });
       return;
     } else if (req.method === 'POST') {
       let body = '';
@@ -280,11 +359,9 @@ const server = http.createServer(async (req, res) => {
           const dataToSave = payload.data !== undefined ? payload.data : payload;
           const merged = setServerData(key, dataToSave);
           broadcastSync(key);
-          res.writeHead(200, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ success: true, key, data: merged }));
+          sendNoCacheJson(res, 200, { success: true, key, data: merged });
         } catch (err) {
-          res.writeHead(400, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ success: false, error: err.message }));
+          sendNoCacheJson(res, 400, { success: false, error: err.message });
         }
       });
       return;

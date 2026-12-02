@@ -17,7 +17,7 @@ import type {
   KitManutencao
 } from '../types';
 import { USERS } from '../types';
-import { syncPushToCloud } from './pocketbaseSync';
+import { syncPushToCloud, syncPushItemToServer, syncDeleteItemOnServer } from './pocketbaseSync';
 import { safeLocalStorageSet, optimizeLocalStorageQuota } from '../utils/storageUtils';
 import { sanitizeFolhaServico } from '../utils/validationUtils';
 import { sanitizeObjectDeep } from '../utils/textEncoding';
@@ -680,13 +680,15 @@ export const db = {
     }
   },
 
-  save<T>(key: string, items: T[]): void {
+  save<T>(key: string, items: T[], options?: { skipPush?: boolean }): void {
     safeLocalStorageSet(key, JSON.stringify(items));
     notifyChange(key);
-    // Push automatically to Cloud/Server immediately in background
-    syncPushToCloud(key, items, { immediate: true }).catch(err => {
-      console.warn('[Cloud Sync Push Background Error]', err);
-    });
+    if (!options?.skipPush) {
+      // Push automatically to Cloud/Server immediately in background (with auto-chunking for large collections)
+      syncPushToCloud(key, items, { immediate: true }).catch(err => {
+        console.warn('[Cloud Sync Push Background Error]', err);
+      });
+    }
   },
 
   getSingle<T>(key: string, id: string): T | undefined {
@@ -705,7 +707,8 @@ export const db = {
     }
     const list = this.get<T>(key);
     const updated = [sanitizedItem as T, ...list];
-    this.save(key, updated);
+    this.save(key, updated, { skipPush: true });
+    syncPushItemToServer(key, sanitizedItem).catch(() => {});
     return sanitizedItem as T;
   },
 
@@ -725,15 +728,18 @@ export const db = {
       merged.atualizadoEm = now;
     }
     list[index] = merged as T;
-    this.save(key, list);
+    this.save(key, list, { skipPush: true });
+    syncPushItemToServer(key, merged).catch(() => {});
     return merged as T;
   },
 
   delete(key: string, id: string): boolean {
     const list = this.get<any>(key);
+    const target = list.find((i: any) => i.id === id);
     const filtered = list.filter((i: any) => i.id !== id);
     if (filtered.length !== list.length) {
-      this.save(key, filtered);
+      this.save(key, filtered, { skipPush: true });
+      syncDeleteItemOnServer(key, id, target?.numero).catch(() => {});
       return true;
     }
     return false;

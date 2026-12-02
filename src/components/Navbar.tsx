@@ -23,8 +23,7 @@ import {
 } from 'lucide-react';
 import type { NavigationTab, UserProfile } from '../types';
 import { USERS } from '../types';
-import { checkPocketBaseConnection } from '../services/pocketbase';
-import { syncPullFromCloud, syncPushAllToServer } from '../services/pocketbaseSync';
+import { syncPullFromCloud, syncPushAllToServer, getSyncStatus } from '../services/pocketbaseSync';
 import { checkForAppUpdate, subscribeToUpdates, reloadAppWithCacheClear } from '../services/updateService';
 
 interface NavbarProps {
@@ -77,19 +76,48 @@ export const Navbar: React.FC<NavbarProps> = ({
 
   const [isManualSyncing, setIsManualSyncing] = useState(false);
 
+  const checkServerSyncHealth = async () => {
+    const localSync = getSyncStatus();
+    try {
+      const res = await fetch(`/api/sync-status?_t=${Date.now()}`, { cache: 'no-store' });
+      if (res.ok) {
+        if (!localSync.connected || localSync.error) {
+          return {
+            connected: false,
+            message: localSync.error || 'Erro ao sincronizar dados com o servidor'
+          };
+        }
+        return {
+          connected: true,
+          message: 'Sincronizado em tempo real com o servidor central'
+        };
+      }
+      return {
+        connected: false,
+        message: `Servidor de sincronização respondeu HTTP ${res.status}`
+      };
+    } catch (err: any) {
+      return {
+        connected: false,
+        message: localSync.error || err?.message || 'Servidor central inacessível'
+      };
+    }
+  };
+
   const handleManualSync = async () => {
     if (isManualSyncing) return;
     setIsManualSyncing(true);
     try {
       await syncPushAllToServer();
       await syncPullFromCloud({ force: true });
-      const res = await checkPocketBaseConnection();
+      const res = await checkServerSyncHealth();
       setPbStatus(res);
       if (typeof window !== 'undefined') {
         window.dispatchEvent(new CustomEvent('oficina_hp_db_changed', { detail: { source: 'manual_sync' } }));
       }
     } catch {
-      // ignore
+      const res = await checkServerSyncHealth();
+      setPbStatus(res);
     } finally {
       setTimeout(() => setIsManualSyncing(false), 600);
     }
@@ -114,13 +142,30 @@ export const Navbar: React.FC<NavbarProps> = ({
   useEffect(() => {
     let isMounted = true;
     const check = async () => {
-      const res = await checkPocketBaseConnection();
+      const res = await checkServerSyncHealth();
       if (isMounted) setPbStatus(res);
     };
+    const handleSyncStatusEvent = (ev: any) => {
+      const detail = ev?.detail;
+      if (!isMounted || !detail) return;
+      if (!detail.connected || detail.error) {
+        setPbStatus({
+          connected: false,
+          message: detail.error || 'Falha na sincronização com o servidor'
+        });
+      } else {
+        setPbStatus({
+          connected: true,
+          message: 'Sincronizado em tempo real com o servidor central'
+        });
+      }
+    };
     check();
+    window.addEventListener('oficina_hp_sync_status_changed', handleSyncStatusEvent);
     const interval = setInterval(check, 15000);
     return () => {
       isMounted = false;
+      window.removeEventListener('oficina_hp_sync_status_changed', handleSyncStatusEvent);
       clearInterval(interval);
     };
   }, []);
@@ -206,20 +251,34 @@ export const Navbar: React.FC<NavbarProps> = ({
           type="button"
           onClick={handleManualSync}
           disabled={isManualSyncing}
-          title={isManualSyncing ? 'A sincronizar dados entre computadores...' : 'Sincronizar dados entre computadores agora'}
+          title={isManualSyncing ? 'A sincronizar dados entre computadores...' : `${pbStatus.message} — Clique para sincronizar agora`}
           className={`flex items-center gap-1.5 px-2.5 py-1 rounded-xl text-xs font-mono border backdrop-blur-md transition-all active:scale-95 hover:opacity-90 cursor-pointer ${
             pbStatus.connected
               ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/30 hover:border-emerald-400'
-              : 'bg-emerald-500/10 text-emerald-400 border-emerald-500/30 hover:border-emerald-400'
+              : 'bg-rose-500/15 text-rose-400 border-rose-500/40 hover:border-rose-400'
           }`}
         >
-          <Database className={`w-3.5 h-3.5 ${isManualSyncing ? 'animate-spin text-hp-400' : 'text-emerald-400'}`} />
+          <Database className={`w-3.5 h-3.5 ${
+            isManualSyncing
+              ? 'animate-spin text-hp-400'
+              : pbStatus.connected
+                ? 'text-emerald-400'
+                : 'text-rose-400'
+          }`} />
           <span className="hidden xl:inline">
-            {isManualSyncing ? 'A sincronizar...' : 'Sincronizado'}
+            {isManualSyncing
+              ? 'A sincronizar...'
+              : pbStatus.connected
+                ? 'Sincronizado'
+                : 'Sem Sincronização'}
           </span>
           <span
             className={`w-2 h-2 rounded-full ${
-              isManualSyncing ? 'bg-hp-400 animate-ping' : 'bg-emerald-400 animate-pulse'
+              isManualSyncing
+                ? 'bg-hp-400 animate-ping'
+                : pbStatus.connected
+                  ? 'bg-emerald-400 animate-pulse'
+                  : 'bg-rose-500 animate-ping'
             }`}
           />
         </button>

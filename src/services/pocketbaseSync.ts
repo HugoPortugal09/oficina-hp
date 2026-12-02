@@ -1,6 +1,6 @@
 import { getPocketBase } from './pocketbase';
 import { STORAGE_KEYS } from './dbService';
-import { safeLocalStorageSet } from '../utils/storageUtils';
+import { safeLocalStorageSet, stripHeavyInlineMedia } from '../utils/storageUtils';
 import { sanitizeObjectDeep } from '../utils/textEncoding';
 
 export interface SyncStatus {
@@ -22,6 +22,12 @@ const SYNC_COLLECTION = 'app_data';
 // Debounce map for sync pushes to avoid excessive network calls
 const pushTimeouts: Record<string, NodeJS.Timeout> = {};
 
+function emitSyncStatusChange(): void {
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('oficina_hp_sync_status_changed', { detail: { ...syncStatus } }));
+  }
+}
+
 /**
  * Extracts the latest modification timestamp from an item.
  */
@@ -41,12 +47,39 @@ function getItemTimestamp(item: any): number {
   );
 }
 
+function isItemTombstoned(item: any, tombstonesForKey?: Record<string, string>): boolean {
+  if (!item || typeof item !== 'object' || !tombstonesForKey || typeof tombstonesForKey !== 'object') {
+    return false;
+  }
+  const itemTime = getItemTimestamp(item);
+  const idKey = item.id && String(item.id).trim() ? `id:${String(item.id).trim()}` : '';
+  const numKey = item.numero && String(item.numero).trim() ? `num:${String(item.numero).trim().toUpperCase()}` : '';
+
+  for (const k of [idKey, numKey]) {
+    if (!k || !tombstonesForKey[k]) continue;
+    const deletedAtMs = new Date(tombstonesForKey[k]).getTime();
+    if (!isNaN(deletedAtMs) && deletedAtMs >= itemTime) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Merges local and remote collections safely without losing items.
  */
-export function mergeCollectionData(localData: any, remoteData: any): any {
+export function mergeCollectionData(
+  localData: any,
+  remoteData: any,
+  tombstonesForKey?: Record<string, string>
+): any {
   if (!remoteData) return localData;
-  if (!localData) return remoteData;
+  if (!localData) {
+    if (Array.isArray(remoteData)) {
+      return remoteData.filter((item: any) => !isItemTombstoned(item, tombstonesForKey));
+    }
+    return remoteData;
+  }
 
   // If not arrays (e.g. configuration object), prefer remote if available or merge objects
   if (!Array.isArray(localData) || !Array.isArray(remoteData)) {
@@ -79,6 +112,9 @@ export function mergeCollectionData(localData: any, remoteData: any): any {
 
   const smartMergeTwoItems = (olderItem: any, newerItem: any): any => {
     const merged = { ...olderItem, ...newerItem };
+    if ('_test' in merged) {
+      delete merged._test;
+    }
 
     const oldMat = String(olderItem?.matricula || '').trim().toUpperCase();
     const newMat = String(newerItem?.matricula || '').trim().toUpperCase();
@@ -118,13 +154,13 @@ export function mergeCollectionData(localData: any, remoteData: any): any {
 
   // Add remote items first
   remoteData.forEach((item: any, idx: number) => {
-    if (isInvalidItem(item)) return;
+    if (isInvalidItem(item) || isItemTombstoned(item, tombstonesForKey)) return;
     mergedMap.set(getKey(item, idx), item);
   });
 
   // Merge or add local items (compare accurate timestamps & data completeness)
   localData.forEach((item: any, idx: number) => {
-    if (isInvalidItem(item)) return;
+    if (isInvalidItem(item) || isItemTombstoned(item, tombstonesForKey)) return;
     const key = getKey(item, idx);
     if (mergedMap.has(key)) {
       const remoteItem = mergedMap.get(key);
@@ -145,32 +181,133 @@ export function mergeCollectionData(localData: any, remoteData: any): any {
 }
 
 /**
- * Directly pushes a specific collection to the central server and PocketBase.
+ * Envia um único item (criação ou atualização) para o servidor central (/api/item/:key).
+ */
+export async function syncPushItemToServer(key: string, item: any): Promise<boolean> {
+  if (!item || typeof fetch === 'undefined') return false;
+  try {
+    const cleanArr = stripHeavyInlineMedia(key, [item]);
+    const cleanItem = Array.isArray(cleanArr) && cleanArr.length > 0 ? cleanArr[0] : item;
+    const res = await fetch(`/api/item/${encodeURIComponent(key)}`, {
+      method: 'POST',
+      cache: 'no-store',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ item: cleanItem })
+    });
+    if (res.ok) {
+      syncStatus.lastSyncTime = new Date();
+      syncStatus.connected = true;
+      syncStatus.error = null;
+      emitSyncStatusChange();
+      return true;
+    }
+
+    syncStatus.connected = false;
+    syncStatus.error = `Erro HTTP ${res.status} ao guardar ${key}`;
+    emitSyncStatusChange();
+  } catch (err: any) {
+    syncStatus.connected = false;
+    syncStatus.error = err?.message || `Falha de rede ao enviar item para ${key}`;
+    emitSyncStatusChange();
+  }
+
+  // Fallback para push completo/chunked se disponível localmente
+  if (typeof localStorage !== 'undefined') {
+    const raw = localStorage.getItem(key);
+    if (raw) {
+      try {
+        return await executePush(key, JSON.parse(raw));
+      } catch {}
+    }
+  }
+  return false;
+}
+
+/**
+ * Remove um item no servidor central registando tombstone para propagar entre PCs.
+ */
+export async function syncDeleteItemOnServer(
+  key: string,
+  deleteId: string,
+  deleteNumero?: string
+): Promise<boolean> {
+  if (typeof fetch === 'undefined') return false;
+  try {
+    const res = await fetch(`/api/item/${encodeURIComponent(key)}`, {
+      method: 'POST',
+      cache: 'no-store',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ deleteId, deleteNumero })
+    });
+    if (res.ok) {
+      syncStatus.lastSyncTime = new Date();
+      syncStatus.connected = true;
+      syncStatus.error = null;
+      emitSyncStatusChange();
+      return true;
+    }
+    syncStatus.connected = false;
+    syncStatus.error = `Erro HTTP ${res.status} ao eliminar em ${key}`;
+    emitSyncStatusChange();
+    return false;
+  } catch (err: any) {
+    syncStatus.connected = false;
+    syncStatus.error = err?.message || `Falha de rede ao eliminar em ${key}`;
+    emitSyncStatusChange();
+    return false;
+  }
+}
+
+/**
+ * Directly pushes a specific collection to the central server (automatically chunked if > 250 KB) and PocketBase.
  */
 async function executePush(key: string, data: any): Promise<boolean> {
   try {
-    const payloadData = data;
+    const cleanData = stripHeavyInlineMedia(key, data);
 
-    // 1. Centralized Node.js Server Push (Authoritative Storage with intelligent merge)
-    try {
-      if (typeof fetch !== 'undefined') {
-        const res = await fetch(`/api/data/${encodeURIComponent(key)}`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ data: payloadData })
-        });
-        if (res.ok) {
-          const json = await res.json();
-          if (json.data && Array.isArray(json.data) && typeof localStorage !== 'undefined') {
-            safeLocalStorageSet(key, JSON.stringify(json.data));
+    // 1. Centralized Node.js Server Push (Authoritative Storage)
+    if (typeof fetch !== 'undefined') {
+      const serialized = JSON.stringify(cleanData);
+
+      if (Array.isArray(cleanData) && serialized.length > 250000) {
+        const CHUNK_SIZE = 60;
+        const totalChunks = Math.ceil(cleanData.length / CHUNK_SIZE);
+        for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex++) {
+          const chunk = cleanData.slice(chunkIndex * CHUNK_SIZE, (chunkIndex + 1) * CHUNK_SIZE);
+          const res = await fetch(`/api/data-chunk/${encodeURIComponent(key)}`, {
+            method: 'POST',
+            cache: 'no-store',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ items: chunk, chunkIndex, totalChunks })
+          });
+          if (!res.ok) {
+            syncStatus.connected = false;
+            syncStatus.error = `Erro HTTP ${res.status} ao sincronizar bloco ${chunkIndex + 1}/${totalChunks} (${key})`;
+            emitSyncStatusChange();
+            return false;
           }
         }
+      } else {
+        const res = await fetch(`/api/data/${encodeURIComponent(key)}`, {
+          method: 'POST',
+          cache: 'no-store',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ data: cleanData })
+        });
+        if (!res.ok) {
+          syncStatus.connected = false;
+          syncStatus.error = `Erro HTTP ${res.status} ao sincronizar ${key}`;
+          emitSyncStatusChange();
+          return false;
+        }
+        const json = await res.json();
+        if (json.data && Array.isArray(json.data) && typeof localStorage !== 'undefined') {
+          safeLocalStorageSet(key, JSON.stringify(json.data));
+        }
       }
-    } catch (err) {
-      console.warn(`[Server Sync] Aviso ao enviar ${key} para o servidor:`, err);
     }
 
-    // 2. Secondary Cloud Backup: PocketBase (background non-blocking so timeouts never stall sync)
+    // 2. Secondary Cloud Backup: PocketBase (background non-blocking)
     (async () => {
       try {
         const pb = getPocketBase();
@@ -181,13 +318,13 @@ async function executePush(key: string, data: any): Promise<boolean> {
 
         if (existingRecord) {
           await pb.collection(SYNC_COLLECTION).update(existingRecord.id, {
-            data: payloadData,
+            data: cleanData,
             timestamp: new Date().toISOString()
           });
         } else {
           await pb.collection(SYNC_COLLECTION).create({
             key: key,
-            data: payloadData,
+            data: cleanData,
             timestamp: new Date().toISOString()
           });
         }
@@ -199,12 +336,14 @@ async function executePush(key: string, data: any): Promise<boolean> {
     syncStatus.lastSyncTime = new Date();
     syncStatus.connected = true;
     syncStatus.error = null;
+    emitSyncStatusChange();
     return true;
   } catch (err: any) {
     console.warn(`[Sync] Error syncing ${key}:`, err?.message || err);
-    syncStatus.lastSyncTime = new Date();
-    syncStatus.connected = true;
-    return true;
+    syncStatus.connected = false;
+    syncStatus.error = err?.message || `Erro ao sincronizar ${key}`;
+    emitSyncStatusChange();
+    return false;
   }
 }
 
@@ -212,7 +351,6 @@ async function executePush(key: string, data: any): Promise<boolean> {
  * Pushes a specific collection to cloud/server in background (or immediately if options.immediate is true)
  */
 export async function syncPushToCloud(key: string, data: any, options?: { immediate?: boolean }): Promise<boolean> {
-  // Clear any existing debounce timeout for this key
   if (pushTimeouts[key]) {
     clearTimeout(pushTimeouts[key]);
     delete pushTimeouts[key];
@@ -227,7 +365,7 @@ export async function syncPushToCloud(key: string, data: any, options?: { immedi
       delete pushTimeouts[key];
       const result = await executePush(key, data);
       resolve(result);
-    }, 250); // 250ms debounce
+    }, 250);
   });
 }
 
@@ -236,9 +374,8 @@ export async function syncPushToCloud(key: string, data: any, options?: { immedi
  */
 export async function fetchRecordFromCloud<T = any>(key: string): Promise<T | null> {
   try {
-    // 1. Try server
     if (typeof fetch !== 'undefined') {
-      const res = await fetch(`/api/data/${encodeURIComponent(key)}`);
+      const res = await fetch(`/api/data/${encodeURIComponent(key)}?_t=${Date.now()}`, { cache: 'no-store' });
       if (res.ok) {
         const json = await res.json();
         if (json.data !== undefined) return json.data as T;
@@ -247,7 +384,6 @@ export async function fetchRecordFromCloud<T = any>(key: string): Promise<T | nu
   } catch {}
 
   try {
-    // 2. Try PocketBase
     const pb = getPocketBase();
     const record = await pb.collection(SYNC_COLLECTION).getFirstListItem(`key="${key}"`);
     if (record && record.data !== undefined) {
@@ -270,19 +406,23 @@ export async function syncPullFromCloud(options?: { force?: boolean }): Promise<
   }
 
   syncStatus.isSyncing = true;
+  emitSyncStatusChange();
 
   activePullPromise = (async () => {
     try {
       let hasChanges = false;
+      let serverReachable = false;
       const serverKeysLoaded = new Set<string>();
 
       // 1. Primary Pull from Central Node.js Server (/api/data-all)
       try {
         if (typeof fetch !== 'undefined') {
-          const res = await fetch('/api/data-all');
+          const res = await fetch(`/api/data-all?_t=${Date.now()}`, { cache: 'no-store' });
           if (res.ok) {
+            serverReachable = true;
             const json = await res.json();
             const serverStore = json.data || {};
+            const tombstones = json.tombstones || {};
             for (const [key, serverData] of Object.entries(serverStore)) {
               if (!key.startsWith('oficina_hp_') || key.startsWith('folha_photos_')) continue;
               serverKeysLoaded.add(key);
@@ -292,17 +432,26 @@ export async function syncPullFromCloud(options?: { force?: boolean }): Promise<
                 if (currentLocalStr) currentLocal = JSON.parse(currentLocalStr);
               } catch {}
 
-              const merged = mergeCollectionData(currentLocal, sanitizeObjectDeep(serverData));
+              const merged = mergeCollectionData(
+                currentLocal,
+                sanitizeObjectDeep(serverData),
+                tombstones?.[key]
+              );
               const newStr = JSON.stringify(merged);
               if (currentLocalStr !== newStr) {
                 safeLocalStorageSet(key, newStr);
                 hasChanges = true;
               }
             }
+          } else {
+            syncStatus.connected = false;
+            syncStatus.error = `Erro HTTP ${res.status} ao obter dados do servidor`;
           }
         }
-      } catch (err) {
+      } catch (err: any) {
         console.warn('[Sync] Falha no pull do servidor central:', err);
+        syncStatus.connected = false;
+        syncStatus.error = err?.message || 'Falha ao contactar servidor central';
       }
 
       // 2. Secondary Pull from PocketBase ONLY for keys not returned by central server (/api/data-all)
@@ -348,14 +497,19 @@ export async function syncPullFromCloud(options?: { force?: boolean }): Promise<
         window.dispatchEvent(new CustomEvent('oficina_hp_db_changed', { detail: { source: 'cloud_sync' } }));
       }
 
-      syncStatus.lastSyncTime = new Date();
-      syncStatus.connected = true;
-      syncStatus.error = null;
+      if (serverReachable) {
+        syncStatus.lastSyncTime = new Date();
+        syncStatus.connected = true;
+        syncStatus.error = null;
+      }
       syncStatus.isSyncing = false;
-      return true;
+      emitSyncStatusChange();
+      return serverReachable;
     } catch (err: any) {
       syncStatus.isSyncing = false;
+      syncStatus.connected = false;
       syncStatus.error = err?.message || 'Erro de sincronização';
+      emitSyncStatusChange();
       return false;
     } finally {
       activePullPromise = null;
@@ -381,7 +535,9 @@ export function subscribeToRealtimeSync(): () => void {
           if (!event.data || event.data.startsWith(':')) return;
           const payload = JSON.parse(event.data);
           if (payload.type === 'sync' && payload.key && payload.key.startsWith('oficina_hp_')) {
-            const res = await fetch(`/api/data/${encodeURIComponent(payload.key)}`);
+            const res = await fetch(`/api/data/${encodeURIComponent(payload.key)}?_t=${Date.now()}`, {
+              cache: 'no-store'
+            });
             if (res.ok) {
               const json = await res.json();
               if (json.data) {
@@ -391,7 +547,11 @@ export function subscribeToRealtimeSync(): () => void {
                   if (currentLocalStr) currentLocal = JSON.parse(currentLocalStr);
                 } catch {}
 
-                const merged = mergeCollectionData(currentLocal, sanitizeObjectDeep(json.data));
+                const merged = mergeCollectionData(
+                  currentLocal,
+                  sanitizeObjectDeep(json.data),
+                  json.tombstones
+                );
                 const newStr = JSON.stringify(merged);
                 if (currentLocalStr !== newStr) {
                   safeLocalStorageSet(payload.key, newStr);
@@ -400,6 +560,9 @@ export function subscribeToRealtimeSync(): () => void {
                   }));
                 }
               }
+            }
+            if (payload.key === STORAGE_KEYS.VISITAS || payload.key === STORAGE_KEYS.FOLHAS_SERVICO) {
+              syncPullFromCloud({ force: true }).catch(() => {});
             }
           }
         } catch (err) {
@@ -429,7 +592,7 @@ export function subscribeToRealtimeSync(): () => void {
             if (currentLocalStr) currentLocal = JSON.parse(currentLocalStr);
           } catch {}
 
-          const merged = mergeCollectionData(currentLocal, record.data);
+          const merged = mergeCollectionData(currentLocal, sanitizeObjectDeep(record.data));
           const newCloudStr = JSON.stringify(merged);
           if (currentLocalStr !== newCloudStr) {
             safeLocalStorageSet(record.key, newCloudStr);
@@ -471,60 +634,44 @@ export async function uploadAllLocalToCloud(): Promise<{ success: boolean; count
       if (localDataStr) {
         try {
           const parsed = JSON.parse(localDataStr);
-          await syncPushToCloud(key, parsed, { immediate: true });
-          count++;
+          const ok = await executePush(key, parsed);
+          if (ok) count++;
         } catch {}
       }
     }
 
-    await syncPushAllToServer();
-    return { success: true, count };
+    return { success: count > 0, count };
   } catch (err: any) {
     return { success: false, count: 0, error: err?.message || 'Erro ao enviar dados para a cloud' };
   }
 }
 
 /**
- * Envia todas as coleções do localStorage para a API do servidor Node.js
- * e atualiza o localStorage com o resultado final fundido.
+ * Envia todas as coleções do localStorage individualmente (em chunks se grande) para o servidor Node.js,
+ * evitando erros HTTP 413 e mantendo o estado de sincronização atualizado.
  */
 export async function syncPushAllToServer(): Promise<boolean> {
   try {
     if (typeof localStorage === 'undefined' || typeof fetch === 'undefined') return false;
-    const store: Record<string, any> = {};
+    let allSucceeded = true;
+
     for (const key of Object.values(STORAGE_KEYS)) {
       const val = localStorage.getItem(key);
-      if (val) {
-        try {
-          store[key] = JSON.parse(val);
-        } catch {}
+      if (!val) continue;
+      try {
+        const parsed = JSON.parse(val);
+        const ok = await executePush(key, parsed);
+        if (!ok) allSucceeded = false;
+      } catch {
+        allSucceeded = false;
       }
     }
-    const res = await fetch('/api/sync-all', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ data: store })
-    });
-    if (res.ok) {
-      const json = await res.json();
-      if (json.data && typeof json.data === 'object') {
-        let hasChanges = false;
-        for (const [key, mergedList] of Object.entries(json.data)) {
-          const currentStr = localStorage.getItem(key);
-          const newStr = JSON.stringify(mergedList);
-          if (currentStr !== newStr) {
-            safeLocalStorageSet(key, newStr);
-            hasChanges = true;
-          }
-        }
-        if (hasChanges && typeof window !== 'undefined') {
-          window.dispatchEvent(new CustomEvent('oficina_hp_db_changed', { detail: { source: 'server_sync_all' } }));
-        }
-      }
-      return true;
-    }
-    return false;
-  } catch {
+
+    return allSucceeded;
+  } catch (err: any) {
+    syncStatus.connected = false;
+    syncStatus.error = err?.message || 'Erro ao enviar dados para o servidor';
+    emitSyncStatusChange();
     return false;
   }
 }

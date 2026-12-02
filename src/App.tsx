@@ -57,7 +57,13 @@ function FullscreenFallback() {
 }
 
 import { db, STORAGE_KEYS } from './services/dbService';
-import { syncPullFromCloud, subscribeToRealtimeSync, syncPushAllToServer } from './services/pocketbaseSync';
+import {
+  syncPullFromCloud,
+  subscribeToRealtimeSync,
+  syncPushAllToServer,
+  syncPushItemToServer,
+  syncDeleteItemOnServer
+} from './services/pocketbaseSync';
 import { cleanupOrphanLocalStorageKeys } from './utils/storageUtils';
 import { startAutomationRunner } from './services/automationRunner';
 import { parseCurrentRoute, buildPath, findFolhaByParam } from './utils/routeUtils';
@@ -381,21 +387,27 @@ export default function App() {
     const existing = db.get<VisitaCliente>(STORAGE_KEYS.VISITAS);
     const index = existing.findIndex(v => v.id === visita.id || (v.numero && v.numero === visita.numero));
     let updated: VisitaCliente[];
+    let finalVisita: VisitaCliente;
     if (index >= 0) {
       updated = [...existing];
-      updated[index] = { ...existing[index], ...visitaWithTimestamp };
+      finalVisita = { ...existing[index], ...visitaWithTimestamp };
+      updated[index] = finalVisita;
     } else {
-      updated = [visitaWithTimestamp, ...existing];
+      finalVisita = visitaWithTimestamp;
+      updated = [finalVisita, ...existing];
     }
-    db.save(STORAGE_KEYS.VISITAS, updated);
+    db.save(STORAGE_KEYS.VISITAS, updated, { skipPush: true });
     setVisitas(updated);
+    syncPushItemToServer(STORAGE_KEYS.VISITAS, finalVisita).catch(() => {});
   };
 
   const handleDeleteVisita = (id: string) => {
     const existing = db.get<VisitaCliente>(STORAGE_KEYS.VISITAS);
+    const target = existing.find(v => v.id === id);
     const updated = existing.filter(v => v.id !== id);
-    db.save(STORAGE_KEYS.VISITAS, updated);
+    db.save(STORAGE_KEYS.VISITAS, updated, { skipPush: true });
     setVisitas(updated);
+    syncDeleteItemOnServer(STORAGE_KEYS.VISITAS, id, target?.numero).catch(() => {});
   };
 
   const handleUpdateFolhaDirect = (folha: FolhaServico) => {
@@ -406,7 +418,10 @@ export default function App() {
       atualizadoEm: now
     };
     const existing = db.get<FolhaServico>(STORAGE_KEYS.FOLHAS_SERVICO);
-    const index = existing.findIndex(f => f.id === folha.id);
+    const folhaNumUpper = folha.numero ? String(folha.numero).trim().toUpperCase() : '';
+    const index = existing.findIndex(f =>
+      f.id === folha.id || (folhaNumUpper && f.numero && String(f.numero).trim().toUpperCase() === folhaNumUpper)
+    );
     let updated: FolhaServico[];
     if (index >= 0) {
       updated = [...existing];
@@ -414,8 +429,9 @@ export default function App() {
     } else {
       updated = [folhaWithTimestamp, ...existing];
     }
-    db.save(STORAGE_KEYS.FOLHAS_SERVICO, updated);
+    db.save(STORAGE_KEYS.FOLHAS_SERVICO, updated, { skipPush: true });
     setFolhas(updated);
+    syncPushItemToServer(STORAGE_KEYS.FOLHAS_SERVICO, folhaWithTimestamp).catch(() => {});
   };
 
   const [updateAvailable, setUpdateAvailable] = useState(false);

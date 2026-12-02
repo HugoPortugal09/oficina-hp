@@ -1,16 +1,29 @@
 import fs from 'fs';
 import path from 'path';
 
-const DATA_FILE = path.join(process.cwd(), 'server_data_store.json');
+const DATA_DIR = process.env.DATA_DIR || (fs.existsSync('/data') ? '/data' : process.cwd());
+const DATA_FILE = path.join(DATA_DIR, 'server_data_store.json');
+const TOMBSTONE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+
+try {
+  if (!fs.existsSync(DATA_DIR)) {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+  }
+} catch {}
 
 // In-memory cache of stored collections
 let memoryStore = {};
 
 try {
-  if (fs.existsSync(DATA_FILE)) {
-    const raw = fs.readFileSync(DATA_FILE, 'utf8');
+  const cwdFallback = path.join(process.cwd(), 'server_data_store.json');
+  const fileToLoad = fs.existsSync(DATA_FILE)
+    ? DATA_FILE
+    : (DATA_DIR !== process.cwd() && fs.existsSync(cwdFallback) ? cwdFallback : null);
+
+  if (fileToLoad) {
+    const raw = fs.readFileSync(fileToLoad, 'utf8');
     memoryStore = JSON.parse(raw);
-    console.log(`[ServerStorage] 📦 Carregadas ${Object.keys(memoryStore).length} coleções de ${DATA_FILE}`);
+    console.log(`[ServerStorage] 📦 Carregadas ${Object.keys(memoryStore).length} coleções de ${fileToLoad}`);
   }
 } catch (err) {
   console.warn('[ServerStorage] Aviso ao carregar server_data_store.json:', err.message);
@@ -21,6 +34,9 @@ let saveTimeout = null;
 
 function persistToDisk() {
   try {
+    if (!fs.existsSync(DATA_DIR)) {
+      fs.mkdirSync(DATA_DIR, { recursive: true });
+    }
     const tempFile = `${DATA_FILE}.tmp`;
     fs.writeFileSync(tempFile, JSON.stringify(memoryStore, null, 2), 'utf8');
     fs.renameSync(tempFile, DATA_FILE);
@@ -34,7 +50,28 @@ function schedulePersist() {
   saveTimeout = setTimeout(() => {
     persistToDisk();
     saveTimeout = null;
-  }, 200);
+  }, 150);
+}
+
+function pruneOldTombstones() {
+  const tombstones = memoryStore._tombstones;
+  if (!tombstones || typeof tombstones !== 'object') return;
+  const cutoff = Date.now() - TOMBSTONE_TTL_MS;
+  for (const [colKey, entries] of Object.entries(tombstones)) {
+    if (!entries || typeof entries !== 'object') {
+      delete tombstones[colKey];
+      continue;
+    }
+    for (const [itemKey, deletedAt] of Object.entries(entries)) {
+      const ts = deletedAt ? new Date(deletedAt).getTime() : 0;
+      if (!ts || isNaN(ts) || ts < cutoff) {
+        delete entries[itemKey];
+      }
+    }
+    if (Object.keys(entries).length === 0) {
+      delete tombstones[colKey];
+    }
+  }
 }
 
 function getItemTimestamp(item) {
@@ -69,6 +106,24 @@ function isInvalidItem(item) {
   if (item.id && BLACKLISTED_IDS.has(item.id)) return true;
   if (!item.numero && item.matricula && BLACKLISTED_TRUNCATED_PLATES.has(String(item.matricula).trim().toUpperCase())) {
     return true;
+  }
+  return false;
+}
+
+function isTombstoned(item, tombstonesForKey) {
+  if (!item || typeof item !== 'object' || !tombstonesForKey || typeof tombstonesForKey !== 'object') {
+    return false;
+  }
+  const itemTime = getItemTimestamp(item);
+  const idKey = item.id && String(item.id).trim() ? `id:${String(item.id).trim()}` : '';
+  const numKey = item.numero && String(item.numero).trim() ? `num:${String(item.numero).trim().toUpperCase()}` : '';
+
+  for (const k of [idKey, numKey]) {
+    if (!k || !tombstonesForKey[k]) continue;
+    const deletedAtMs = new Date(tombstonesForKey[k]).getTime();
+    if (!isNaN(deletedAtMs) && deletedAtMs >= itemTime) {
+      return true;
+    }
   }
   return false;
 }
@@ -124,9 +179,14 @@ function getKey(item, idx) {
   return `idx:${idx}`;
 }
 
-export function mergeCollection(currentData, incomingData) {
+export function mergeCollection(currentData, incomingData, tombstonesForKey = {}) {
   if (!incomingData) return currentData;
-  if (!currentData) return incomingData;
+  if (!currentData) {
+    if (Array.isArray(incomingData)) {
+      return incomingData.filter(item => !isInvalidItem(item) && !isTombstoned(item, tombstonesForKey));
+    }
+    return incomingData;
+  }
 
   if (!Array.isArray(currentData) || !Array.isArray(incomingData)) {
     if (typeof currentData === 'object' && typeof incomingData === 'object') {
@@ -139,13 +199,13 @@ export function mergeCollection(currentData, incomingData) {
 
   // 1. Inserir dados existentes no servidor
   currentData.forEach((item, idx) => {
-    if (isInvalidItem(item)) return;
+    if (isInvalidItem(item) || isTombstoned(item, tombstonesForKey)) return;
     mergedMap.set(getKey(item, idx), item);
   });
 
   // 2. Fundir dados recebidos (comparar carimbos temporais e completude dos dados)
   incomingData.forEach((item, idx) => {
-    if (isInvalidItem(item)) return;
+    if (isInvalidItem(item) || isTombstoned(item, tombstonesForKey)) return;
     const key = getKey(item, idx);
     if (mergedMap.has(key)) {
       const existingItem = mergedMap.get(key);
@@ -179,11 +239,128 @@ export function getServerData(key, fallback = null) {
  * Grava dados de uma coleção no servidor com merge inteligente
  */
 export function setServerData(key, data) {
+  pruneOldTombstones();
   const current = memoryStore[key];
-  const merged = mergeCollection(current, data);
+  const tombstonesForKey = memoryStore._tombstones?.[key] || {};
+  const merged = mergeCollection(current, data, tombstonesForKey);
   memoryStore[key] = merged;
   schedulePersist();
   return merged;
+}
+
+/**
+ * Insere ou atualiza um único registo de uma coleção sem necessidade de enviar a coleção inteira.
+ */
+export function upsertServerItem(key, item) {
+  pruneOldTombstones();
+  if (!item || typeof item !== 'object') return null;
+
+  if (!memoryStore._tombstones) memoryStore._tombstones = {};
+  const tombstonesForKey = memoryStore._tombstones[key];
+  if (tombstonesForKey && typeof tombstonesForKey === 'object') {
+    const itemTime = getItemTimestamp(item) || Date.now();
+    const idKey = item.id && String(item.id).trim() ? `id:${String(item.id).trim()}` : '';
+    const numKey = item.numero && String(item.numero).trim() ? `num:${String(item.numero).trim().toUpperCase()}` : '';
+    for (const k of [idKey, numKey]) {
+      if (k && tombstonesForKey[k]) {
+        const deletedAtMs = new Date(tombstonesForKey[k]).getTime();
+        if (isNaN(deletedAtMs) || itemTime >= deletedAtMs) {
+          delete tombstonesForKey[k];
+        }
+      }
+    }
+  }
+
+  const current = Array.isArray(memoryStore[key]) ? memoryStore[key] : [];
+  const merged = mergeCollection(current, [item], memoryStore._tombstones[key] || {});
+  memoryStore[key] = merged;
+  schedulePersist();
+
+  const targetKey = getKey(item, 0);
+  const finalItem = merged.find((el, idx) => getKey(el, idx) === targetKey);
+  return finalItem || item;
+}
+
+/**
+ * Remove um item pelo id ou numero e regista tombstone para sincronizar eliminações entre PCs.
+ */
+export function deleteServerItem(key, deleteId, deleteNumero) {
+  pruneOldTombstones();
+  const current = Array.isArray(memoryStore[key]) ? memoryStore[key] : [];
+  const normNum = deleteNumero ? String(deleteNumero).trim().toUpperCase() : '';
+
+  const filtered = current.filter(item => {
+    if (!item || typeof item !== 'object') return true;
+    if (deleteId && item.id === deleteId) return false;
+    if (normNum && item.numero && String(item.numero).trim().toUpperCase() === normNum) return false;
+    return true;
+  });
+
+  memoryStore[key] = filtered;
+
+  if (!memoryStore._tombstones) memoryStore._tombstones = {};
+  if (!memoryStore._tombstones[key]) memoryStore._tombstones[key] = {};
+  const nowIso = new Date().toISOString();
+  if (deleteId && String(deleteId).trim()) {
+    memoryStore._tombstones[key][`id:${String(deleteId).trim()}`] = nowIso;
+  }
+  if (normNum) {
+    memoryStore._tombstones[key][`num:${normNum}`] = nowIso;
+  }
+
+  schedulePersist();
+  return { deleted: true, count: filtered.length };
+}
+
+/**
+ * Devolve os tombstones de eliminações ativas.
+ */
+export function getTombstones() {
+  pruneOldTombstones();
+  return memoryStore._tombstones || {};
+}
+
+/**
+ * Devolve estatísticas atuais de armazenamento e contagens do servidor.
+ */
+export function getServerStats() {
+  const countOf = (k) => (Array.isArray(memoryStore[k]) ? memoryStore[k].length : 0);
+  return {
+    folhas: countOf('oficina_hp_folhas_servico'),
+    visitas: countOf('oficina_hp_visitas'),
+    tarefas: countOf('oficina_hp_tarefas'),
+    equipamentos: countOf('oficina_hp_equipamentos'),
+    empresas: countOf('oficina_hp_empresas'),
+    clientes: countOf('oficina_hp_clientes'),
+    pecas: countOf('oficina_hp_pecas_catalogo'),
+    pedidosPecas: countOf('oficina_hp_pedidos_pecas'),
+    propostas: countOf('oficina_hp_propostas'),
+    contratos: countOf('oficina_hp_contratos'),
+    dataDir: DATA_DIR,
+    timestamp: new Date().toISOString()
+  };
+}
+
+function stripHeavyInlineFromFolhas(folhas) {
+  if (!Array.isArray(folhas)) return folhas;
+  return folhas.map(f => {
+    if (!f || typeof f !== 'object') return f;
+    let changed = false;
+    const copy = { ...f };
+    if ('_test' in copy) {
+      delete copy._test;
+      changed = true;
+    }
+    if (Array.isArray(copy.fotos) && copy.fotos.some(p => typeof p === 'string' && p.length > 60000)) {
+      copy.fotos = copy.fotos.filter(p => typeof p !== 'string' || p.length <= 60000);
+      changed = true;
+    }
+    if (Array.isArray(copy.fotosCliente) && copy.fotosCliente.some(p => typeof p === 'string' && p.length > 60000)) {
+      copy.fotosCliente = copy.fotosCliente.filter(p => typeof p !== 'string' || p.length <= 60000);
+      changed = true;
+    }
+    return changed ? copy : f;
+  });
 }
 
 /**
@@ -192,8 +369,12 @@ export function setServerData(key, data) {
 export function getAllServerData() {
   const result = {};
   for (const [k, v] of Object.entries(memoryStore)) {
-    if (k.startsWith('folha_photos_')) continue;
-    result[k] = v;
+    if (k.startsWith('folha_photos_') || k === '_tombstones') continue;
+    if (k === 'oficina_hp_folhas_servico') {
+      result[k] = stripHeavyInlineFromFolhas(v);
+    } else {
+      result[k] = v;
+    }
   }
   return result;
 }
