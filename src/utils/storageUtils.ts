@@ -43,14 +43,19 @@ export function cleanupOrphanLocalStorageKeys(): void {
     const keysToRemove: string[] = [];
     for (let i = 0; i < localStorage.length; i++) {
       const key = localStorage.key(i);
+      if (!key) continue;
       if (
-        key &&
-        (key.startsWith('email_') ||
-          key.startsWith('task_notification_') ||
-          key.startsWith('auto_last_') ||
-          key.startsWith('folha_photos_'))
+        key.startsWith('email_') ||
+        key.startsWith('task_notification_') ||
+        key.startsWith('auto_last_') ||
+        key.startsWith('folha_photos_')
       ) {
         keysToRemove.push(key);
+      } else if (key === 'oficina_hp_email_logs' || key === 'oficina_hp_email_import_logs') {
+        const val = localStorage.getItem(key) || '';
+        if (val.length > 20000) {
+          keysToRemove.push(key);
+        }
       }
     }
     if (keysToRemove.length > 0) {
@@ -264,8 +269,8 @@ export function stripHeavyInlineMedia<T>(key: string, items: T): T {
   if (!Array.isArray(items)) return items;
 
   if (key === STORAGE_KEYS.FOLHAS_SERVICO) {
-    const isLargeList = items.length > 100;
-    return items.map((item: any, idx: number) => {
+    const isLargeList = items.length > 50;
+    return items.map((item: any) => {
       if (!item || typeof item !== 'object') return item;
       let changed = false;
       const copy: any = { ...item };
@@ -275,38 +280,32 @@ export function stripHeavyInlineMedia<T>(key: string, items: T): T {
         changed = true;
       }
 
-      const isConcludedOrOld =
-        copy.status === 'Concluído' ||
-        copy.status === 'Feito' ||
-        String(copy.status || '').startsWith('FEITO') ||
-        idx >= 40;
-
       if (Array.isArray(copy.fotos) && copy.fotos.length > 0) {
+        const hasInlineDataUrl = copy.fotos.some((p: any) => typeof p === 'string' && p.startsWith('data:image/'));
         const hasHeavyPhoto = copy.fotos.some((p: any) => typeof p === 'string' && p.length > 60000);
-        if (hasHeavyPhoto || (isLargeList && isConcludedOrOld)) {
+        if ((isLargeList && hasInlineDataUrl) || hasHeavyPhoto) {
           if (copy.id) {
             savePhotosToIndexedDB(copy.id, copy.fotos, copy.numero).catch(() => {});
           }
-          if (isLargeList && isConcludedOrOld) {
-            copy.fotos = [];
-            changed = true;
-          } else if (hasHeavyPhoto) {
-            copy.fotos = copy.fotos.filter((p: any) => typeof p !== 'string' || p.length <= 60000);
-            changed = true;
-          }
+          copy.fotos = copy.fotos.filter((p: any) => {
+            if (typeof p !== 'string') return false;
+            if (isLargeList && p.startsWith('data:image/')) return false;
+            return p.length <= 60000;
+          });
+          changed = true;
         }
       }
 
       if (Array.isArray(copy.fotosCliente) && copy.fotosCliente.length > 0) {
-        const hasHeavyClientPhoto = copy.fotosCliente.some((p: any) => typeof p === 'string' && p.length > 60000);
-        if (hasHeavyClientPhoto || (isLargeList && isConcludedOrOld)) {
-          if (isLargeList && isConcludedOrOld) {
-            copy.fotosCliente = [];
-            changed = true;
-          } else if (hasHeavyClientPhoto) {
-            copy.fotosCliente = copy.fotosCliente.filter((p: any) => typeof p !== 'string' || p.length <= 60000);
-            changed = true;
-          }
+        const hasInlineClient = copy.fotosCliente.some((p: any) => typeof p === 'string' && p.startsWith('data:image/'));
+        const hasHeavyClient = copy.fotosCliente.some((p: any) => typeof p === 'string' && p.length > 60000);
+        if ((isLargeList && hasInlineClient) || hasHeavyClient) {
+          copy.fotosCliente = copy.fotosCliente.filter((p: any) => {
+            if (typeof p !== 'string') return false;
+            if (isLargeList && p.startsWith('data:image/')) return false;
+            return p.length <= 60000;
+          });
+          changed = true;
         }
       }
 

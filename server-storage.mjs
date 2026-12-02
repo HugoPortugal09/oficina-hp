@@ -351,12 +351,12 @@ function stripHeavyInlineFromFolhas(folhas) {
       delete copy._test;
       changed = true;
     }
-    if (Array.isArray(copy.fotos) && copy.fotos.some(p => typeof p === 'string' && p.length > 60000)) {
-      copy.fotos = copy.fotos.filter(p => typeof p !== 'string' || p.length <= 60000);
+    if (Array.isArray(copy.fotos) && copy.fotos.some(p => typeof p === 'string' && (p.startsWith('data:image/') || p.length > 60000))) {
+      copy.fotos = copy.fotos.filter(p => typeof p === 'string' && !p.startsWith('data:image/') && p.length <= 60000);
       changed = true;
     }
-    if (Array.isArray(copy.fotosCliente) && copy.fotosCliente.some(p => typeof p === 'string' && p.length > 60000)) {
-      copy.fotosCliente = copy.fotosCliente.filter(p => typeof p !== 'string' || p.length <= 60000);
+    if (Array.isArray(copy.fotosCliente) && copy.fotosCliente.some(p => typeof p === 'string' && (p.startsWith('data:image/') || p.length > 60000))) {
+      copy.fotosCliente = copy.fotosCliente.filter(p => typeof p === 'string' && !p.startsWith('data:image/') && p.length <= 60000);
       changed = true;
     }
     return changed ? copy : f;

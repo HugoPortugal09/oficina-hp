@@ -1,6 +1,7 @@
 import { getPocketBase } from './pocketbase';
 import { STORAGE_KEYS } from './dbService';
-import { safeLocalStorageSet, stripHeavyInlineMedia } from '../utils/storageUtils';
+import { stripHeavyInlineMedia } from '../utils/storageUtils';
+import { getCollectionRaw, setCollectionCache } from '../utils/kvStorage';
 import { sanitizeObjectDeep } from '../utils/textEncoding';
 
 export interface SyncStatus {
@@ -212,13 +213,11 @@ export async function syncPushItemToServer(key: string, item: any): Promise<bool
   }
 
   // Fallback para push completo/chunked se disponível localmente
-  if (typeof localStorage !== 'undefined') {
-    const raw = localStorage.getItem(key);
-    if (raw) {
-      try {
-        return await executePush(key, JSON.parse(raw));
-      } catch {}
-    }
+  const localVal = getCollectionRaw(key);
+  if (localVal) {
+    try {
+      return await executePush(key, localVal);
+    } catch {}
   }
   return false;
 }
@@ -301,8 +300,8 @@ async function executePush(key: string, data: any): Promise<boolean> {
           return false;
         }
         const json = await res.json();
-        if (json.data && Array.isArray(json.data) && typeof localStorage !== 'undefined') {
-          safeLocalStorageSet(key, JSON.stringify(json.data));
+        if (json.data && Array.isArray(json.data)) {
+          setCollectionCache(key, json.data);
         }
       }
     }
@@ -423,24 +422,32 @@ export async function syncPullFromCloud(options?: { force?: boolean }): Promise<
             const json = await res.json();
             const serverStore = json.data || {};
             const tombstones = json.tombstones || {};
-            for (const [key, serverData] of Object.entries(serverStore)) {
+
+            // Processar primeiro coleções leves/críticas (ex: visitas, tarefas) e por último folhas_servico
+            const orderedEntries = Object.entries(serverStore).sort(([keyA], [keyB]) => {
+              if (keyA === STORAGE_KEYS.FOLHAS_SERVICO && keyB !== STORAGE_KEYS.FOLHAS_SERVICO) return 1;
+              if (keyB === STORAGE_KEYS.FOLHAS_SERVICO && keyA !== STORAGE_KEYS.FOLHAS_SERVICO) return -1;
+              return 0;
+            });
+
+            for (const [key, serverData] of orderedEntries) {
               if (!key.startsWith('oficina_hp_') || key.startsWith('folha_photos_')) continue;
               serverKeysLoaded.add(key);
-              const currentLocalStr = localStorage.getItem(key);
-              let currentLocal = null;
               try {
-                if (currentLocalStr) currentLocal = JSON.parse(currentLocalStr);
-              } catch {}
-
-              const merged = mergeCollectionData(
-                currentLocal,
-                sanitizeObjectDeep(serverData),
-                tombstones?.[key]
-              );
-              const newStr = JSON.stringify(merged);
-              if (currentLocalStr !== newStr) {
-                safeLocalStorageSet(key, newStr);
-                hasChanges = true;
+                const currentLocal = getCollectionRaw(key);
+                const merged = mergeCollectionData(
+                  currentLocal,
+                  sanitizeObjectDeep(serverData),
+                  tombstones?.[key]
+                );
+                const prevStr = currentLocal ? JSON.stringify(currentLocal) : '';
+                const newStr = JSON.stringify(merged);
+                if (prevStr !== newStr) {
+                  setCollectionCache(key, merged);
+                  hasChanges = true;
+                }
+              } catch (keyErr) {
+                console.warn(`[Sync] Aviso ao processar chave ${key}:`, keyErr);
               }
             }
           } else {
@@ -474,17 +481,17 @@ export async function syncPullFromCloud(options?: { force?: boolean }): Promise<
             if (record.key && record.data) {
               if (!record.key.startsWith('oficina_hp_') || record.key.startsWith('folha_photos_')) continue;
               if (serverKeysLoaded.has(record.key)) continue;
-              const currentLocalStr = localStorage.getItem(record.key);
-              let currentLocal = null;
               try {
-                if (currentLocalStr) currentLocal = JSON.parse(currentLocalStr);
-              } catch {}
-
-              const merged = mergeCollectionData(currentLocal, sanitizeObjectDeep(record.data));
-              const newCloudStr = JSON.stringify(merged);
-              if (currentLocalStr !== newCloudStr) {
-                safeLocalStorageSet(record.key, newCloudStr);
-                hasChanges = true;
+                const currentLocal = getCollectionRaw(record.key);
+                const merged = mergeCollectionData(currentLocal, sanitizeObjectDeep(record.data));
+                const prevStr = currentLocal ? JSON.stringify(currentLocal) : '';
+                const newCloudStr = JSON.stringify(merged);
+                if (prevStr !== newCloudStr) {
+                  setCollectionCache(record.key, merged);
+                  hasChanges = true;
+                }
+              } catch (keyErr) {
+                console.warn(`[Sync] Aviso ao processar chave PocketBase ${record.key}:`, keyErr);
               }
             }
           }
@@ -541,20 +548,16 @@ export function subscribeToRealtimeSync(): () => void {
             if (res.ok) {
               const json = await res.json();
               if (json.data) {
-                const currentLocalStr = localStorage.getItem(payload.key);
-                let currentLocal = null;
-                try {
-                  if (currentLocalStr) currentLocal = JSON.parse(currentLocalStr);
-                } catch {}
-
+                const currentLocal = getCollectionRaw(payload.key);
                 const merged = mergeCollectionData(
                   currentLocal,
                   sanitizeObjectDeep(json.data),
                   json.tombstones
                 );
+                const prevStr = currentLocal ? JSON.stringify(currentLocal) : '';
                 const newStr = JSON.stringify(merged);
-                if (currentLocalStr !== newStr) {
-                  safeLocalStorageSet(payload.key, newStr);
+                if (prevStr !== newStr) {
+                  setCollectionCache(payload.key, merged);
                   window.dispatchEvent(new CustomEvent('oficina_hp_db_changed', {
                     detail: { source: 'server_sse', key: payload.key }
                   }));
@@ -586,20 +589,18 @@ export function subscribeToRealtimeSync(): () => void {
         if (record.key && record.data) {
           if (!record.key.startsWith('oficina_hp_') || record.key.startsWith('folha_photos_')) return;
 
-          const currentLocalStr = localStorage.getItem(record.key);
-          let currentLocal = null;
           try {
-            if (currentLocalStr) currentLocal = JSON.parse(currentLocalStr);
-          } catch {}
-
-          const merged = mergeCollectionData(currentLocal, sanitizeObjectDeep(record.data));
-          const newCloudStr = JSON.stringify(merged);
-          if (currentLocalStr !== newCloudStr) {
-            safeLocalStorageSet(record.key, newCloudStr);
-            if (typeof window !== 'undefined') {
-              window.dispatchEvent(new CustomEvent('oficina_hp_db_changed', { detail: { source: 'realtime_event', key: record.key } }));
+            const currentLocal = getCollectionRaw(record.key);
+            const merged = mergeCollectionData(currentLocal, sanitizeObjectDeep(record.data));
+            const prevStr = currentLocal ? JSON.stringify(currentLocal) : '';
+            const newCloudStr = JSON.stringify(merged);
+            if (prevStr !== newCloudStr) {
+              setCollectionCache(record.key, merged);
+              if (typeof window !== 'undefined') {
+                window.dispatchEvent(new CustomEvent('oficina_hp_db_changed', { detail: { source: 'realtime_event', key: record.key } }));
+              }
             }
-          }
+          } catch {}
         }
       }
     }).catch(() => {});
@@ -630,11 +631,10 @@ export async function uploadAllLocalToCloud(): Promise<{ success: boolean; count
     const keys = Object.values(STORAGE_KEYS);
 
     for (const key of keys) {
-      const localDataStr = localStorage.getItem(key);
-      if (localDataStr) {
+      const localVal = getCollectionRaw(key);
+      if (localVal) {
         try {
-          const parsed = JSON.parse(localDataStr);
-          const ok = await executePush(key, parsed);
+          const ok = await executePush(key, localVal);
           if (ok) count++;
         } catch {}
       }
@@ -647,20 +647,19 @@ export async function uploadAllLocalToCloud(): Promise<{ success: boolean; count
 }
 
 /**
- * Envia todas as coleções do localStorage individualmente (em chunks se grande) para o servidor Node.js,
+ * Envia todas as coleções da cache local / localStorage individualmente (em chunks se grande) para o servidor Node.js,
  * evitando erros HTTP 413 e mantendo o estado de sincronização atualizado.
  */
 export async function syncPushAllToServer(): Promise<boolean> {
   try {
-    if (typeof localStorage === 'undefined' || typeof fetch === 'undefined') return false;
+    if (typeof fetch === 'undefined') return false;
     let allSucceeded = true;
 
     for (const key of Object.values(STORAGE_KEYS)) {
-      const val = localStorage.getItem(key);
+      const val = getCollectionRaw(key);
       if (!val) continue;
       try {
-        const parsed = JSON.parse(val);
-        const ok = await executePush(key, parsed);
+        const ok = await executePush(key, val);
         if (!ok) allSucceeded = false;
       } catch {
         allSucceeded = false;

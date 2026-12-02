@@ -23,6 +23,7 @@ import {
 } from 'lucide-react';
 import type { NavigationTab, UserProfile } from '../types';
 import { USERS } from '../types';
+import { db, STORAGE_KEYS } from '../services/dbService';
 import { syncPullFromCloud, syncPushAllToServer, getSyncStatus } from '../services/pocketbaseSync';
 import { checkForAppUpdate, subscribeToUpdates, reloadAppWithCacheClear } from '../services/updateService';
 
@@ -78,18 +79,33 @@ export const Navbar: React.FC<NavbarProps> = ({
 
   const checkServerSyncHealth = async () => {
     const localSync = getSyncStatus();
+    const localFolhas = db.get<any>(STORAGE_KEYS.FOLHAS_SERVICO).length;
+    const localVisitas = db.get<any>(STORAGE_KEYS.VISITAS).length;
     try {
       const res = await fetch(`/api/sync-status?_t=${Date.now()}`, { cache: 'no-store' });
       if (res.ok) {
+        const stats = await res.json();
+        const serverFolhas = typeof stats.folhas === 'number' ? stats.folhas : localFolhas;
+        const serverVisitas = typeof stats.visitas === 'number' ? stats.visitas : localVisitas;
+        const summary = `Servidor: ${serverFolhas} FS · ${serverVisitas} Visitas | Local: ${localFolhas} FS · ${localVisitas} Visitas`;
+
+        if (serverFolhas > localFolhas || serverVisitas > localVisitas) {
+          syncPullFromCloud({ force: true }).catch(() => {});
+          return {
+            connected: false,
+            message: `A atualizar diferenças (${summary})`
+          };
+        }
+
         if (!localSync.connected || localSync.error) {
           return {
             connected: false,
-            message: localSync.error || 'Erro ao sincronizar dados com o servidor'
+            message: `${localSync.error || 'Erro ao sincronizar dados com o servidor'} (${summary})`
           };
         }
         return {
           connected: true,
-          message: 'Sincronizado em tempo real com o servidor central'
+          message: `Sincronizado (${summary})`
         };
       }
       return {
@@ -108,6 +124,7 @@ export const Navbar: React.FC<NavbarProps> = ({
     if (isManualSyncing) return;
     setIsManualSyncing(true);
     try {
+      await syncPullFromCloud({ force: true });
       await syncPushAllToServer();
       await syncPullFromCloud({ force: true });
       const res = await checkServerSyncHealth();

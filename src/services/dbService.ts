@@ -19,8 +19,11 @@ import type {
 import { USERS } from '../types';
 import { syncPushToCloud, syncPushItemToServer, syncDeleteItemOnServer } from './pocketbaseSync';
 import { safeLocalStorageSet, optimizeLocalStorageQuota } from '../utils/storageUtils';
+import { getCollectionRaw, setCollectionCache, hydrateAllFromIndexedDB } from '../utils/kvStorage';
 import { sanitizeFolhaServico } from '../utils/validationUtils';
 import { sanitizeObjectDeep } from '../utils/textEncoding';
+
+export { getCollectionRaw, setCollectionCache, hydrateAllFromIndexedDB };
 
 const STORAGE_KEYS = {
   EMPRESAS: 'oficina_hp_empresas',
@@ -668,10 +671,9 @@ export function normalizeFolhaServico(f: any): FolhaServico {
 export const db = {
   get<T>(key: string): T[] {
     try {
-      const data = localStorage.getItem(key);
-      if (!data) return [];
-      const parsed = JSON.parse(data) as T[];
-      if (key === STORAGE_KEYS.FOLHAS_SERVICO && Array.isArray(parsed)) {
+      const parsed = getCollectionRaw(key) as T[] | null;
+      if (!parsed || !Array.isArray(parsed)) return [];
+      if (key === STORAGE_KEYS.FOLHAS_SERVICO) {
         return parsed.map(item => normalizeFolhaServico(item)) as unknown as T[];
       }
       return parsed;
@@ -681,7 +683,7 @@ export const db = {
   },
 
   save<T>(key: string, items: T[], options?: { skipPush?: boolean }): void {
-    safeLocalStorageSet(key, JSON.stringify(items));
+    setCollectionCache(key, items);
     notifyChange(key);
     if (!options?.skipPush) {
       // Push automatically to Cloud/Server immediately in background (with auto-chunking for large collections)

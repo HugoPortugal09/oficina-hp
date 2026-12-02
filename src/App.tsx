@@ -56,7 +56,7 @@ function FullscreenFallback() {
   );
 }
 
-import { db, STORAGE_KEYS } from './services/dbService';
+import { db, STORAGE_KEYS, hydrateAllFromIndexedDB } from './services/dbService';
 import {
   syncPullFromCloud,
   subscribeToRealtimeSync,
@@ -451,6 +451,13 @@ export default function App() {
     db.initSeed();
     loadAllData();
 
+    // 0. Hidratar cache em memória a partir do IndexedDB (para casos em que o localStorage tenha atingido os 5 MB)
+    hydrateAllFromIndexedDB()
+      .then((hydrated) => {
+        if (hydrated) loadAllData();
+      })
+      .catch(() => {});
+
     // 1. Initial Bidirectional Sync (Pull authoritative server state first, then push any missing local updates)
     syncPullFromCloud({ force: true })
       .then(() => syncPushAllToServer())
@@ -476,6 +483,7 @@ export default function App() {
     const handleSync = () => {
       if (syncThrottleTimer) return;
       syncThrottleTimer = setTimeout(() => { syncThrottleTimer = null; }, 3000);
+      checkForAppUpdate().catch(() => {});
       syncPullFromCloud({ force: true })
         .then(() => syncPushAllToServer())
         .then(() => loadAllData())
